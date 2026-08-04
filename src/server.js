@@ -1,8 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import { verifyWebhookSignature } from "./verifyWebhook.js";
-import { createGithubClient, getPullRequestDiff, getPullRequestMeta, postReviewComment } from "./github.js";
-import { reviewDiff, formatReviewAsMarkdown } from "./reviewer.js";
+import { createGithubClient, getPullRequestDiff } from "./github.js";
+import { createToolDispatcher } from "./tools.js";
+import { runAgenticReview } from "./reviewer.js";
 
 const {
   GITHUB_TOKEN,
@@ -11,6 +12,7 @@ const {
   CLAUDE_MODEL = "claude-sonnet-4-6",
   PORT = 3000,
   MAX_DIFF_CHARS = 60000,
+  MAX_AGENT_ITERATIONS = 6,
 } = process.env;
 
 for (const [name, val] of Object.entries({ GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET, ANTHROPIC_API_KEY })) {
@@ -50,40 +52,40 @@ app.post("/webhook", verifyWebhookSignature(GITHUB_WEBHOOK_SECRET), async (req, 
   const repo = payload.repository.name;
   const pull_number = payload.pull_request.number;
 
-  console.log(`Reviewing PR #${pull_number} on ${owner}/${repo} (action: ${payload.action})`);
+  const log = (msg) => console.log(`[PR #${pull_number}] ${msg}`);
+
+  const diff = await getPullRequestDiff(octokit, { owner, repo, pull_number }).catch(() => null);
+  if (!diff || diff.trim().length === 0) {
+    log(`Empty diff, skipping review`);
+    return;
+  }
+
+  log(`Starting agentic review (action: ${payload.action})`);
+
+  const dispatch = createToolDispatcher({
+    octokit,
+    owner,
+    repo,
+    pull_number,
+    maxDiffChars: Number(MAX_DIFF_CHARS),
+    log,
+  });
 
   try {
-    const [diff, meta] = await Promise.all([
-      getPullRequestDiff(octokit, { owner, repo, pull_number }),
-      getPullRequestMeta(octokit, { owner, repo, pull_number }),
-    ]);
-
-    if (!diff || diff.trim().length === 0) {
-      console.log(`PR #${pull_number}: empty diff, skipping`);
-      return;
-    }
-
-    const review = await reviewDiff({
+    const result = await runAgenticReview({
       apiKey: ANTHROPIC_API_KEY,
       model: CLAUDE_MODEL,
-      diff,
-      prTitle: meta.title,
-      prBody: meta.body,
-      maxDiffChars: Number(MAX_DIFF_CHARS),
+      dispatch,
+      maxIterations: Number(MAX_AGENT_ITERATIONS),
+      log,
     });
 
-    const commentBody = formatReviewAsMarkdown(review);
-
-    await postReviewComment(octokit, {
-      owner,
-      repo,
-      issue_number: pull_number,
-      body: commentBody,
-    });
-
-    console.log(`PR #${pull_number}: posted review (verdict: ${review.verdict})`);
+    if (!result.posted) {
+      log(`No review posted — reason: ${result.reason}`);
+    }
   } catch (err) {
-    console.error(`PR #${pull_number}: review failed —`, err);
+    log(`Review failed — ${err.message}`);
+    console.error(err);
   }
 });
 
