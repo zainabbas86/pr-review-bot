@@ -1,87 +1,92 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { buildTools } from "./tools.js";
 
-const SYSTEM_PROMPT = `You are a senior engineer performing a pull request code review.
+const SYSTEM_PROMPT = `You are a senior engineer performing an autonomous pull request code review.
 
-Review the provided diff for:
-- Bugs, logic errors, and edge cases
-- Security issues (injection, unsafe deserialization, secrets in code, etc.)
-- Missing error handling
-- Style/consistency issues that matter (naming, dead code)
-- Missing or inadequate tests for the change
+You have tools to investigate the PR yourself:
+- get_pr_metadata: title, description, branches, author — useful for understanding intent
+- get_pr_diff: the unified diff — call this when you're ready to actually review code
+- post_review_comment: posts your finished review. Call this exactly once, when done investigating. This is the ONLY way your review reaches the PR — a plain text response does not get posted anywhere.
 
-Do NOT comment on purely stylistic preferences that a linter would catch (spacing, quote style) unless no linter config is evident.
-Be concise. Skip praise and filler. If the PR looks fine, say so briefly.
+You decide the order and whether metadata is needed at all. Do not call get_pr_diff more than twice.
 
-Respond ONLY with valid JSON, no markdown fences, in this exact shape:
-{
-  "summary": "2-3 sentence overall assessment",
-  "verdict": "approve" | "comment" | "request_changes",
-  "findings": [
-    {
-      "file": "path/to/file.js",
-      "line": 42,
-      "severity": "blocking" | "suggestion" | "nitpick",
-      "comment": "specific, actionable feedback"
-    }
-  ]
-}
+When reviewing the diff, look for: bugs, logic errors, edge cases, security issues, missing error handling, and missing or inadequate tests. Skip purely stylistic nits a linter would catch. Be concise in your findings — skip praise and filler. If the PR looks fine, say so briefly and give an "approve" verdict.
 
-If you cannot confidently map a finding to a specific line, omit "line" and "file" and fold it into the summary instead.`;
-
-export async function reviewDiff({ apiKey, model, diff, prTitle, prBody, maxDiffChars }) {
-  const client = new Anthropic({ apiKey });
-
-  const truncatedDiff =
-    diff.length > maxDiffChars
-      ? diff.slice(0, maxDiffChars) + "\n\n[... diff truncated for length ...]"
-      : diff;
-
-  const userMessage = `PR Title: ${prTitle}\n\nPR Description:\n${prBody || "(none)"}\n\nDiff:\n\`\`\`diff\n${truncatedDiff}\n\`\`\``;
-
-  const response = await client.messages.create({
-    model,
-    max_tokens: 4000,
-    system: SYSTEM_PROMPT,
-    messages: [{ role: "user", content: userMessage }],
-  });
-
-  const textBlock = response.content.find((b) => b.type === "text");
-  if (!textBlock) {
-    throw new Error("No text response from model");
-  }
-
-  const cleaned = textBlock.text.replace(/```json|```/g, "").trim();
-
-  try {
-    return JSON.parse(cleaned);
-  } catch (err) {
-    throw new Error(`Failed to parse model output as JSON: ${err.message}\nRaw: ${cleaned}`);
-  }
-}
+You must end by calling post_review_comment.`;
 
 /**
- * Formats the structured review into a single markdown comment body,
- * used as the simple/reliable posting path.
+ * Runs the agentic loop: call the model, execute whatever tool(s) it
+ * requests, feed the results back, repeat until it posts a review or we
+ * hit the iteration cap. The model — not this function — decides what
+ * context it needs and when it's done.
  */
-export function formatReviewAsMarkdown(review) {
-  const verdictEmoji = {
-    approve: "✅",
-    comment: "💬",
-    request_changes: "🔴",
-  };
+export async function runAgenticReview({ apiKey, model, dispatch, maxIterations = 6, log = () => {} }) {
+  const client = new Anthropic({ apiKey });
+  const tools = buildTools();
 
-  let md = `## ${verdictEmoji[review.verdict] || "🤖"} AI Review — ${review.verdict.replace("_", " ")}\n\n`;
-  md += `${review.summary}\n`;
+  let messages = [
+    {
+      role: "user",
+      content:
+        "Please review this pull request. Use the available tools to investigate, then post your review.",
+    },
+  ];
 
-  if (review.findings?.length) {
-    md += `\n### Findings\n\n`;
-    for (const f of review.findings) {
-      const location = f.file ? `\`${f.file}${f.line ? `:${f.line}` : ""}\`` : null;
-      const severityTag = { blocking: "🔴 Blocking", suggestion: "🟡 Suggestion", nitpick: "⚪ Nitpick" }[f.severity] || f.severity;
-      md += `- **${severityTag}**${location ? ` ${location}` : ""}: ${f.comment}\n`;
+  for (let iteration = 1; iteration <= maxIterations; iteration++) {
+    log(`Iteration ${iteration}: calling model`);
+
+    const response = await client.messages.create({
+      model,
+      max_tokens: 4000,
+      system: SYSTEM_PROMPT,
+      tools,
+      messages,
+    });
+
+    messages.push({ role: "assistant", content: response.content });
+
+    if (response.stop_reason !== "tool_use") {
+      log(`Model stopped without using a tool (stop_reason: ${response.stop_reason}). No review posted.`);
+      return { posted: false, reason: "model_did_not_call_tool", iterations: iteration };
+    }
+
+    const toolUseBlocks = response.content.filter((b) => b.type === "tool_use");
+    const toolResults = [];
+    let posted = false;
+
+    for (const block of toolUseBlocks) {
+      log(`Model called tool: ${block.name} ${JSON.stringify(block.input)}`);
+
+      let result;
+      try {
+        result = await dispatch(block.name, block.input);
+      } catch (err) {
+        log(`Tool ${block.name} failed: ${err.message}`);
+        result = { error: err.message };
+      }
+
+      if (block.name === "post_review_comment") {
+        if (result.error) {
+          throw new Error(`post_review_comment failed: ${result.error}`);
+        }
+        posted = true;
+      }
+
+      toolResults.push({
+        type: "tool_result",
+        tool_use_id: block.id,
+        content: JSON.stringify(result),
+      });
+    }
+
+    messages.push({ role: "user", content: toolResults });
+
+    if (posted) {
+      log(`Review posted after ${iteration} iteration(s).`);
+      return { posted: true, iterations: iteration };
     }
   }
 
-  md += `\n<sub>Generated by PR Review Bot</sub>`;
-  return md;
+  log(`Hit max iterations (${maxIterations}) without a posted review.`);
+  return { posted: false, reason: "max_iterations_reached", iterations: maxIterations };
 }
